@@ -1,54 +1,59 @@
 import os
-import sys
-import _json
 import gc
 
 gc.disable()
-_TRANS = bytes.maketrans(b" \n\t\r", b",,,,")
 
 
-class _Ctx:
-    object_hook = None
-    object_pairs_hook = None
-    parse_int = int
-    parse_float = float
-    parse_constant = None
-    strict = True
+class Node(list):
+    __slots__ = ("neg", "val", "num")
+
+    def __init__(self, num):
+        self.num = num
+        self.val = 0
 
 
-_SCAN = _json.make_scanner(_Ctx())
-_ADJ = [[] for _ in range(4001)]
+POS = [Node(i) for i in range(2001)]
+NEG = [Node(-i) for i in range(2001)]
+for _a, _b in zip(POS, NEG):
+    _a.neg = _b
+    _b.neg = _a
+TOK = dict(zip(map(b"%d".__mod__, range(-2000, 2001)), NEG[:0:-1] + POS))
+STAMP = 1
 
 
 class _Fallback(Exception):
     pass
 
 
-def tarjan(n, adj, units):
-    nn = (n << 1) + 1
-    value = bytearray(nn)
-    if units:
-        stack = []
-        for u in units:
-            if value[u] == 2:
+def tarjan(n, units):
+    # Rare budget-overflow path: rebuild int adjacency from the node graph.
+    adj = [[] for _ in range(4001)]
+    for v in range(1, n + 1):
+        adj[v] = [w.num for w in POS[v]]
+        adj[-v] = [w.num for w in NEG[v]]
+    value = bytearray((n << 1) + 1)
+    stack = []
+    for u in units:
+        u = u.num
+        if value[u] == 2:
+            return False
+        if not value[u]:
+            value[u] = 1
+            value[-u] = 2
+            stack.append(u)
+    while stack:
+        v = stack.pop()
+        for w in adj[v]:
+            if value[w] == 2:
                 return False
-            if not value[u]:
-                value[u] = 1
-                value[-u] = 2
-                stack.append(u)
-        while stack:
-            v = stack.pop()
-            for w in adj[v]:
-                if value[w] == 2:
-                    return False
-                if not value[w]:
-                    value[w] = 1
-                    value[-w] = 2
-                    stack.append(w)
-    index = [0] * nn
-    low = [0] * nn
-    onstack = bytearray(nn)
-    comp = [-1] * nn
+            if not value[w]:
+                value[w] = 1
+                value[-w] = 2
+                stack.append(w)
+    index = [0] * ((n << 1) + 1)
+    low = [0] * ((n << 1) + 1)
+    onstack = bytearray((n << 1) + 1)
+    comp = [-1] * ((n << 1) + 1)
     path = []
     nxt = 1
     comp_id = 0
@@ -96,137 +101,110 @@ def tarjan(n, adj, units):
     return True
 
 
-def solve_one(n, m, nums, off, adj):
-    units = []
-    uapp = units.append
-    for a, b in zip(nums[off:off + 2 * m:2], nums[off + 1:off + 2 * m:2]):
-        adj[-a].append(b)
-        adj[-b].append(a)
-        if a == b:
-            uapp(a)
-
-    value = bytearray((n << 1) + 1)
+def solve_one(n, m, units):
+    global STAMP
+    stamp = STAMP
+    STAMP += 2
+    neg_stamp = -stamp
     trail = []
-    stack = []
     budget = 10 * m + 8192
     work = 0
-
-    def prop(lit):
-        nonlocal work
-        stack.clear()
-        stack.append(lit)
-        val = value
-        adjl = adj
-        tapp = trail.append
-        spop = stack.pop
-        sext = stack.extend
-        while stack:
-            v = spop()
-            vv = val[v]
-            if vv == 2:
+    for u in units:
+        if u.val == neg_stamp:
+            return False
+        if u.val != stamp:
+            u.val = stamp
+            u.neg.val = neg_stamp
+            trail.append(u)
+    i = 0
+    while i < len(trail):
+        v = trail[i]
+        i += 1
+        work += len(v)
+        for w in v:
+            wv = w.val
+            if wv == neg_stamp:
                 return False
-            if vv:
-                continue
-            val[v] = 1
-            val[-v] = 2
-            tapp(v)
-            nbrs = adjl[v]
-            work += len(nbrs)
-            sext(nbrs)
-        return True
-
-    def undo(mark):
-        val = value
-        while len(trail) > mark:
-            v = trail.pop()
-            val[v] = 0
-            val[-v] = 0
-
-    try:
-        if units:
-            stack.clear()
-            stack.extend(units)
-            val = value
-            tapp = trail.append
-            spop = stack.pop
-            sext = stack.extend
-            while stack:
-                v = spop()
-                vv = val[v]
-                if vv == 2:
-                    return False
-                if vv:
-                    continue
-                val[v] = 1
-                val[-v] = 2
-                tapp(v)
-                nbrs = adj[v]
-                work += len(nbrs)
-                sext(nbrs)
-        if work > budget:
-            raise _Fallback
-        if n <= 700 and n <= m and m * 2 <= n * 3:
-            degs = [0] * (n + 1)
-            for v in range(1, n + 1):
-                degs[v] = len(adj[v]) + len(adj[-v])
-            order = sorted(range(1, n + 1), key=degs.__getitem__, reverse=True)
-        else:
-            order = range(1, n + 1)
-        dpos = []
-        dfirst = []
-        dmark = []
-        dstage = []
-        pos = 0
-        while True:
-            len_la = len_lb = 0
-            while pos < n:
-                v = order[pos]
-                if value[v]:
-                    pos += 1
-                    continue
-                la = adj[v]
-                lb = adj[-v]
-                len_la = len(la)
-                len_lb = len(lb)
-                if not len_la or not len_lb:
-                    pos += 1
-                    continue
-                break
-            if pos >= n:
-                return True
+            if wv != stamp:
+                w.val = stamp
+                w.neg.val = neg_stamp
+                trail.append(w)
+    if work > budget:
+        raise _Fallback
+    if n <= 700 and n <= m and m * 2 <= n * 3:
+        order = sorted(POS[1:n + 1], key=lambda x: len(x) + len(x.neg), reverse=True)
+    else:
+        order = POS[1:n + 1]
+    dpos = []
+    dfirst = []
+    dmark = []
+    dstage = []
+    pos = 0
+    while True:
+        while pos < n:
             v = order[pos]
-            first = v if len_la <= len_lb else -v
-            dpos.append(pos)
-            dfirst.append(first)
-            dmark.append(len(trail))
-            dstage.append(0)
-            if prop(first):
-                if work > budget:
-                    raise _Fallback
+            if v.val == stamp or v.val == neg_stamp or not v or not v.neg:
                 pos += 1
                 continue
+            break
+        if pos >= n:
+            return True
+        v = order[pos]
+        first = v if len(v) <= len(v.neg) else v.neg
+        dpos.append(pos)
+        dfirst.append(first)
+        dmark.append(len(trail))
+        dstage.append(0)
+        lit = first
+        while True:
+            mark = len(trail)
+            ok = True
+            if lit.val == neg_stamp:
+                ok = False
+            elif lit.val != stamp:
+                lit.val = stamp
+                lit.neg.val = neg_stamp
+                trail.append(lit)
+                i = mark
+                while i < len(trail) and ok:
+                    vv = trail[i]
+                    i += 1
+                    work += len(vv)
+                    for w in vv:
+                        wv = w.val
+                        if wv == neg_stamp:
+                            ok = False
+                            break
+                        if wv != stamp:
+                            w.val = stamp
+                            w.neg.val = neg_stamp
+                            trail.append(w)
+            if ok:
+                if work > budget:
+                    raise _Fallback
+                pos = dpos[-1] + 1
+                break
             while True:
                 if not dpos:
                     return False
-                undo(dmark[-1])
+                mk = dmark[-1]
+                while len(trail) > mk:
+                    x = trail.pop()
+                    x.val = 0
+                    x.neg.val = 0
                 if dstage[-1] == 0:
                     dstage[-1] = 1
-                    if prop(-dfirst[-1]):
-                        pos = dpos[-1] + 1
-                        break
-                    if work > budget:
-                        raise _Fallback
-                    continue
+                    lit = dfirst[-1].neg
+                    break
                 dpos.pop()
                 dfirst.pop()
                 dmark.pop()
                 dstage.pop()
-    except _Fallback:
-        return tarjan(n, adj, units)
+            if work > budget:
+                raise _Fallback
 
 
 def main():
-    sys.setrecursionlimit(10000)
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     try:
@@ -243,25 +221,38 @@ def main():
     fd = os.open(in_path, os.O_RDONLY) if in_path is not None else 0
     chunks = []
     while True:
-        chunk = os.read(fd, 65536)
+        chunk = os.read(fd, 4096)
         if not chunk:
             break
         chunks.append(chunk)
-    data = b"".join(chunks)
-    nums = _SCAN("[" + data.translate(_TRANS).strip(b",").decode("latin1") + "]", 0)[0]
-    adj = _ADJ
-    p = 1
+    raw = b"".join(chunks).split()
+    toks = list(map(TOK.get, raw))
     out = []
     prev_n = 0
-    for _ in range(nums[0]):
-        n = nums[p]
-        m = nums[p + 1]
+    p = 1
+    for _ in range(toks[0].num):
+        n = toks[p].num
+        mx = toks[p + 1]
+        m = mx.num if mx is not None else int(raw[p + 1])
         if prev_n:
-            list(map(list.clear, adj[:prev_n + 1]))
-            list(map(list.clear, adj[4001 - prev_n:]))
+            list(map(list.clear, POS[:prev_n + 1]))
+            list(map(list.clear, NEG[:prev_n + 1]))
         prev_n = n
-        out.append("SAT" if solve_one(n, m, nums, p + 2, adj) else "UNSAT")
-        p += 2 + 2 * m
+        off = p + 2
+        end = off + 2 * m
+        seg = toks[off:end]
+        it = iter(seg)
+        units = []
+        for a, b in zip(it, it):
+            a.neg.append(b)
+            b.neg.append(a)
+            if a is b:
+                units.append(a)
+        try:
+            out.append("SAT" if solve_one(n, m, units) else "UNSAT")
+        except _Fallback:
+            out.append("SAT" if tarjan(n, units) else "UNSAT")
+        p = end
     text = ("\n".join(out) + "\n").encode()
     if out_path is not None:
         fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
