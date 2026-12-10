@@ -123,7 +123,7 @@ def main():
     in_path = None
     out_path = None
     if os.path.isdir(input_dir):
-        names = os.listdir(input_dir)
+        names = sorted(n for n in os.listdir(input_dir) if n.endswith(".in"))
         if names:
             name = names[0]
             in_path = os.path.join(input_dir, name)
