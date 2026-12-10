@@ -1,79 +1,29 @@
 import os
 import gc
+import sys
 
 gc.disable()
+sys.setrecursionlimit(10000)
 
 
 class Node(list):
     __slots__ = ("neg", "val", "id")
 
-    def __init__(self, _=0):
-        self.val = 0
 
-
-POS = list(map(Node, range(2001)))
-NEG = list(map(Node, range(2001)))
+POS = [Node(())]
+NEG = [Node(())]
 POS[0].neg = NEG[0]
 NEG[0].neg = POS[0]
-POS[0].id = 0
-NEG[0].id = 0
-NODE_BY_E = [None] * 65536
-for _v in range(1, 2001):
-    _a = POS[_v]
-    _b = NEG[_v]
-    _a.neg = _b
-    _b.neg = _a
-    _a.id = _v
-    _b.id = -_v
-    _x = _v + 16256 if _v & 128 else _v
-    _e = 0x8080 | (_x & 127) | ((_x >> 8) << 8)
-    NODE_BY_E[_e] = _a
-    NODE_BY_E[_e + 4096] = _b
-TR = bytes.maketrans(b"0123456789- \n",
-                     bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 64, 128, 128]))
-ONES_CACHE = {}
-STAMP = 1
+POS[0].val = NEG[0].val = 0
+NB = [None] * 65536
+ONES32 = int.from_bytes(b"\x01" * 49152, "little")
+MASK15 = ONES32 * 15
+CLEAR = {}
+STAMP = 0
 
 
-class _Fallback(Exception):
-    pass
-
-
-def swar_chunk(data):
-    td = data.translate(TR)
-    size = len(td)
-    dig = int.from_bytes(td, "little")
-    ones = ONES_CACHE.get(size)
-    if ones is None:
-        ones = int.from_bytes(b"\x01" * size, "little")
-        ONES_CACHE[size] = ones
-    sep = (dig >> 7) & ones
-    sign = (dig >> 6) & ones
-    isdig = ones ^ sep ^ sign
-    cond0 = isdig & (sep >> 8)
-    cond1 = isdig & (cond0 >> 8)
-    val = ((dig & (cond0 * 255)) << 8) + (dig & (cond1 * 255)) * 655360
-    cond2 = isdig & (cond1 >> 8)
-    if cond2:
-        val += (dig & (cond2 * 255)) * 1677721600
-        cond3 = isdig & (cond2 >> 8)
-        if cond3:
-            val += (dig & (cond3 * 255)) * 4294967296000
-            cond4 = isdig & (cond3 >> 8)
-            if cond4:
-                val += ((dig & (cond4 * 255)) << 40) * 10000
-    carry = isdig * 255 + (sign << 8)
-    val += (carry & sep) << 12
-    val += (val & (sep << 7)) * 127
-    enc = val | sep * 32896
-    return enc.to_bytes(size + 1, "little").translate(None, b"\x00")
-
-
-def header_val(e):
-    high = (e >> 8) & 127
-    if high >= 63:
-        return (e & 127) | ((high - 64) << 8) | 128
-    return (e & 127) | (high << 8)
+def hv(e):
+    return (e & 127) | ((e >> 8 & 63) << 8) | ((e >> 7) & 128)
 
 
 def parse(data):
@@ -82,174 +32,189 @@ def parse(data):
     parts = []
     i = 0
     size = len(data)
+    carry = b""
     while i < size:
-        j = i + 12288
-        if j < size:
-            j = data.rfind(b"\n", i, j) + 1
+        take = 49152 - len(carry)
+        chunk = carry + data[i:i + take] if carry else data[i:i + take]
+        i += take
+        s = len(chunk)
+        if i < size:
+            k = chunk.rfind(b" ")
+            k2 = chunk.rfind(b"\n")
+            if k2 > k:
+                k = k2
+            carry = chunk[k + 1:]
+            ones = ONES32
+            mask15 = MASK15
         else:
-            j = size
-        parts.append(swar_chunk(data[i:j]))
-        i = j
+            ones = int.from_bytes(b"\x01" * s, "little")
+            mask15 = ones * 15
+        x = int.from_bytes(chunk, "little")
+        isdig = (x >> 4) & ones
+        sign = (x >> 3) & (x >> 2) & ones
+        sep = ones ^ isdig ^ sign
+        dig = x & mask15
+        c0 = isdig & (sep >> 8)
+        c1 = isdig & (c0 >> 8)
+        val = ((dig & (c0 * 255)) << 8) + (dig & (c1 * 255)) * 655360
+        c2 = isdig & (c1 >> 8)
+        if c2:
+            val += (dig & (c2 * 255)) * 1677721600
+            c3 = isdig & (c2 >> 8)
+            if c3:
+                val += (dig & (c3 * 255)) * 4294967296000
+                c4 = isdig & (c3 >> 8)
+                if c4:
+                    val += ((dig & (c4 * 255)) << 40) * 10000
+        val += ((isdig * 255 + (sign << 8)) & sep) << 12
+        val += (val & (sep << 7)) * 127
+        enc = val | sep * 32896
+        parts.append(enc.to_bytes(s + 1, "little").translate(None, b"\x00"))
     return memoryview(b"".join(parts)).cast("H")
 
 
 def tarjan(n):
+    for v in range(1, n + 1):
+        POS[v].id = v
+        NEG[v].id = -v
     index = [0] * 4001
     low = [0] * 4001
     comp = [-1] * 4001
     onstack = bytearray(4001)
     path = []
-    nxt = 1
-    comp_id = 0
+    state = [1, 0, False]
+
+    def dfs(v):
+        vid = v.id
+        index[vid] = low[vid] = state[0]
+        state[0] += 1
+        path.append(v)
+        onstack[vid] = 1
+        for w in v.neg:
+            wid = w.id
+            iw = index[wid]
+            if not iw:
+                dfs(w)
+                if low[wid] < low[vid]:
+                    low[vid] = low[wid]
+            elif onstack[wid] and iw < low[vid]:
+                low[vid] = iw
+        if low[vid] == index[vid]:
+            cid = state[1]
+            while True:
+                w = path.pop()
+                wid = w.id
+                onstack[wid] = 0
+                if comp[-wid] == cid:
+                    state[2] = True
+                comp[wid] = cid
+                if w is v:
+                    break
+            state[1] = cid + 1
+
     for pool, sgn in ((POS, 1), (NEG, -1)):
         for vi in range(1, n + 1):
             s = pool[vi]
-            sid = sgn * vi
-            if index[sid] or not s:
-                continue
-            index[sid] = low[sid] = nxt
-            nxt += 1
-            path.append(s)
-            onstack[sid] = 1
-            stack = [(s, iter(s))]
-            while stack:
-                v, it = stack[-1]
-                vid = v.id
-                descended = False
-                for w in it:
-                    wid = w.id
-                    iw = index[wid]
-                    if not iw:
-                        index[wid] = low[wid] = nxt
-                        nxt += 1
-                        path.append(w)
-                        onstack[wid] = 1
-                        stack.append((w, iter(w)))
-                        descended = True
-                        break
-                    elif onstack[wid] and iw < low[vid]:
-                        low[vid] = iw
-                if not descended:
-                    stack.pop()
-                    if stack:
-                        pid = stack[-1][0].id
-                        if low[vid] < low[pid]:
-                            low[pid] = low[vid]
-                    if low[vid] == index[vid]:
-                        while True:
-                            w = path.pop()
-                            wid = w.id
-                            onstack[wid] = 0
-                            if comp[-wid] == comp_id:
-                                return False
-                            comp[wid] = comp_id
-                            if w is v:
-                                break
-                        comp_id += 1
+            if not index[sgn * vi] and s.neg:
+                dfs(s)
+                if state[2]:
+                    return False
     return True
 
 
-def solve_one(n, m, units):
+def solve(n, m, units):
     global STAMP
-    stamp = STAMP
     STAMP += 2
+    stamp = STAMP
     neg_stamp = -stamp
     trail = []
     tapp = trail.append
     budget = 40 * m + 8192
     work = 0
     for u in units:
-        if u.val == neg_stamp:
+        if u.val is neg_stamp:
             return False
-        if u.val != stamp:
+        if u.val is not stamp:
             u.val = stamp
             u.neg.val = neg_stamp
             tapp(u)
-    i = 0
-    while i < len(trail):
-        v = trail[i]
-        i += 1
-        work += len(v)
-        for w in v:
+    for v in trail:
+        for w in v.neg:
             wv = w.val
-            if wv == stamp:
+            if wv is stamp:
                 continue
-            if wv == neg_stamp:
+            if wv is neg_stamp:
                 return False
             w.val = stamp
             w.neg.val = neg_stamp
             tapp(w)
-    if work > budget:
-        raise _Fallback
-    dpos = []
-    dfirst = []
-    dmark = []
-    dstage = []
+    stack = []
+    sapp = stack.append
     pos = 1
+    pool = POS
     while True:
         if len(trail) == n:
             return True
         while pos <= n:
-            v = POS[pos]
-            if v.val == stamp or v.val == neg_stamp or not v or not v.neg:
+            v = pool[pos]
+            vv = v.val
+            if vv is stamp or vv is neg_stamp or not v or not v.neg:
                 pos += 1
                 continue
             break
         if pos > n:
             return True
-        v = POS[pos]
-        dpos.append(pos)
-        dfirst.append(v)
-        dmark.append(len(trail))
-        dstage.append(0)
-        lit = v
+        sapp((pos << 32) | (len(trail) << 1))
+        lit = pool[pos]
         while True:
             mark = len(trail)
             ok = True
-            if lit.val == neg_stamp:
+            if lit.val is neg_stamp:
                 ok = False
-            elif lit.val != stamp:
+            elif lit.val is not stamp:
                 lit.val = stamp
                 lit.neg.val = neg_stamp
                 tapp(lit)
                 i = mark
-                while i < len(trail) and ok:
-                    vv = trail[i]
-                    i += 1
-                    work += len(vv)
-                    for w in vv:
-                        wv = w.val
-                        if wv == stamp:
-                            continue
-                        if wv == neg_stamp:
-                            ok = False
-                            break
-                        w.val = stamp
-                        w.neg.val = neg_stamp
-                        tapp(w)
+                try:
+                    while ok:
+                        vv = trail[i]
+                        i += 1
+                        adj = vv.neg
+                        work += len(adj)
+                        for w in adj:
+                            wv = w.val
+                            if wv is stamp:
+                                continue
+                            if wv is neg_stamp:
+                                ok = False
+                                break
+                            w.val = stamp
+                            w.neg.val = neg_stamp
+                            tapp(w)
+                except IndexError:
+                    pass
             if ok:
                 if work > budget:
-                    raise _Fallback
-                pos = dpos[-1] + 1
+                    raise OverflowError
+                pos = (stack[-1] >> 32) + 1
                 break
             while True:
-                if not dpos:
+                if not stack:
                     return False
-                mk = dmark[-1]
-                while len(trail) > mk:
-                    x = trail.pop()
+                code = stack[-1]
+                mk = (code >> 1) & 0x7FFFFFFF
+                for x in trail[mk:]:
                     x.val = 0
                     x.neg.val = 0
-                if dstage[-1] == 0:
-                    dstage[-1] = 1
-                    lit = dfirst[-1].neg
+                del trail[mk:]
+                if not code & 1:
+                    stack[-1] = code | 1
+                    lit = pool[code >> 32].neg
                     break
-                dpos.pop()
-                dfirst.pop()
-                dmark.pop()
-                dstage.pop()
+                stack.pop()
             if work > budget:
-                raise _Fallback
+                raise OverflowError
 
 
 def main():
@@ -262,7 +227,7 @@ def main():
     in_path = None
     out_path = None
     if names:
-        name = sorted(names)[0]
+        name = min(names)
         in_path = os.path.join(in_dir, name)
         if os.path.isdir(out_dir):
             out_path = os.path.join(out_dir, name[:-3] + ".out")
@@ -277,32 +242,48 @@ def main():
     out = []
     prev_n = 0
     p = 1
-    total = header_val(toks[0])
-    nb = NODE_BY_E
+    total = hv(toks[0])
+    nb = NB
     for _ in range(total):
-        n = header_val(toks[p])
-        m = header_val(toks[p + 1])
+        n = hv(toks[p])
+        m = hv(toks[p + 1])
+        if n >= len(POS):
+            pa = POS.append
+            na = NEG.append
+            for v in range(len(POS), n + 1):
+                a = Node(())
+                b = Node(())
+                pa(a)
+                na(b)
+                a.neg = b
+                b.neg = a
+                a.val = 0
+                b.val = 0
+                e = ((v & 127) | 128) | ((128 | (v >> 8) | ((v & 128) >> 1)) << 8)
+                nb[e] = a
+                nb[e + 4096] = b
         if prev_n:
-            any(map(list.clear, POS[1:prev_n + 1]))
-            any(map(list.clear, NEG[1:prev_n + 1]))
+            lst = CLEAR.get(prev_n)
+            if lst is None:
+                lst = POS[1:prev_n + 1] + NEG[1:prev_n + 1]
+                CLEAR[prev_n] = lst
+            any(map(list.clear, lst))
         prev_n = n
-        off = p + 2
-        end = off + 2 * m
-        seg = toks[off:end]
+        seg = toks[p + 2:p + 2 + 2 * m]
         units = []
         ua = units.append
         for ea, eb in zip(seg[::2], seg[1::2]):
             a = nb[ea]
             b = nb[eb]
-            a.neg.append(b)
-            b.neg.append(a)
+            a.append(b)
+            b.append(a)
             if a is b:
                 ua(a)
         try:
-            out.append("SAT" if solve_one(n, m, units) else "UNSAT")
-        except _Fallback:
+            out.append("SAT" if solve(n, m, units) else "UNSAT")
+        except OverflowError:
             out.append("SAT" if tarjan(n) else "UNSAT")
-        p = end
+        p += 2 + 2 * m
     text = ("\n".join(out) + "\n").encode()
     if out_path is not None:
         fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
