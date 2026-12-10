@@ -1,72 +1,145 @@
-"""2-SAT sprint solver: unit propagation + iterative Tarjan SCC.
+"""2-SAT sprint v5 (research variant): morphology hybrid, encoding split.
 
-Reads a batch of 2-SAT instances (first line T, then per instance `N M`
-followed by M clauses `a b`) from /input/<id>.in (or stdin when run
-locally) and writes one SAT/UNSAT line per instance to /output/<id>.out
-(or stdout).
-
-Literal encoding: variable i (1-based) is literal 2*(i-1) when positive
-and 2*(i-1)+1 when negative; a literal's complement is its code ^ 1.
-Clause (a|b) is the two implications ~a -> b and ~b -> a.
-
-Pipeline per instance:
-- Build the implication graph once. When there are more clauses than
-  variables, literal codes come from a precomputed table indexed by the
-  raw literal (one O(n) build, then a lookup per literal instead of a
-  branch plus arithmetic); otherwise codes are computed inline, which
-  is cheaper when clauses are few.
-- If the instance has any unit clause, run unit propagation first:
-  a forced-true literal forces every literal reachable from it, and a
-  contradiction found here decides the instance without any SCC work.
-  Propagation is complete in the usual sense: forcing literal l true
-  also forces the complement of every predecessor of ~l, because the
-  contrapositive edge is in the graph as a forward edge out of ~l.
-- Whatever propagation leaves unassigned cannot reach an assigned
-  literal and back: an edge out of an assigned-true literal would have
-  forced its target, and an edge into an assigned-false literal would
-  have forced its source (through the contrapositive). So the remaining
-  literals form a closed subgraph and Tarjan runs on that alone.
-- Iterative Tarjan with an explicit iterator stack (chains 2000 deep
-  would blow Python's recursion limit); as soon as a finished component
-  holds both x and ~x the instance is UNSAT and the solver stops.
-- The outer loop only starts from literals that occur in some clause:
-  an isolated literal is a singleton component that can never
-  contradict its own complement.
-
-Parsing is one bulk read().split() + map(int, ...) in C.
+- n <= 700 (many-small / random-threshold / unit / dense-mix batches):
+  bounded DPLL propagation over signed literals (literal = raw input
+  int, complement = -x, arrays indexed x+n). Signed build needs no code
+  table and appends already-parsed ints (~25% faster build, measured).
+  Decisions in descending total-degree order (C map(len)/map(add) +
+  C sort), majority polarity first (occurrences of l = out-degree of
+  ~l, so majority literal = smaller own out-degree). Backtrack restores
+  a bytearray snapshot (C memcpy). Work/decision budget overflow falls
+  back to rebuilding in code encoding + Tarjan (rare, bounded).
+- n > 700 (chains / large / sparse-large): compact codes
+  (complement = code ^ 1, direct indexing; measured faster for Tarjan),
+  unit propagation if units exist, iterative Tarjan, early exit.
+  Sparse-large tracks start nodes; dense scans all 2n skipping empties.
+- Parse: bytes.translate + stdlib _json C scanner (import ~free,
+  unlike import json), split()+map(int) fallback if _json missing.
+- Clauses paired by zip(it, it) over a C-sliced segment. Unit (a|a)
+  records a unit + single edge ~a->a; tautology (a|-a) adds self-loops,
+  harmless. os.write + os._exit(0) skips shutdown GC.
 """
 
 import os
 import sys
+from operator import add
+
+_TRANS = bytes.maketrans(b" \n\t\r", b",,,,")
+_TABLE = [0] * 4001
+_TABLE[1:2001] = range(0, 4000, 2)    # table[v] = 2*(v-1)
+_TABLE[2001:] = range(3999, 0, -2)    # table[-v] = 2*(v-1)+1 (wraps)
 
 
-def solve_one(n, m, nums, p):
-    """Decide one instance. nums holds all ints; clauses start at p.
+class _Fallback(Exception):
+    pass
 
-    Returns (satisfiable, new_p).
-    """
+
+def parse(data):
+    try:
+        import _json
+
+        class Ctx:
+            object_hook = None
+            object_pairs_hook = None
+            parse_int = int
+            parse_float = float
+            parse_constant = None
+            strict = True
+
+        scan = _json.make_scanner(Ctx())
+        return scan("[" + data.translate(_TRANS).strip(b",").decode() + "]", 0)[0]
+    except Exception:
+        pass
+    return list(map(int, data.split()))
+
+
+def build_signed(n, seg):
+    adj = [[] for _ in range((n << 1) + 1)]
+    units = []
+    it = iter(seg)
+    for a, b in zip(it, it):
+        if a == b:
+            units.append(a)
+            adj[n - a].append(a)
+            continue
+        adj[n - a].append(b)
+        adj[n - b].append(a)
+    return adj, units
+
+
+def solve_dpll(n, m, adj, units):
+    value = bytearray((n << 1) + 1)
+    budget = 10 * m + 8192
+    work = [0]
+
+    def propagate(lit):
+        stack = [lit]
+        while stack:
+            v = stack.pop()
+            vv = value[v + n]
+            if vv == 2:
+                return False
+            if vv:
+                continue
+            value[v + n] = 1
+            value[n - v] = 2
+            nbrs = adj[v + n]
+            work[0] += len(nbrs)
+            if work[0] > budget:
+                raise _Fallback
+            for w in nbrs:
+                vw = value[w + n]
+                if vw == 2:
+                    return False
+                if not vw:
+                    stack.append(w)
+        return True
+
+    for u in units:
+        if not propagate(u):
+            return False
+    # adj[:n] = negative literals -n..-1; reversed aligns with v=1..n.
+    degs = list(map(add, map(len, adj[n + 1:]), map(len, reversed(adj[:n]))))
+    order = [v for _, v in sorted(zip(degs, range(1, n + 1)), reverse=True)]
+    decisions = [0]
+
+    def search(pos):
+        while pos < n and value[order[pos] + n]:
+            pos += 1
+        if pos >= n:
+            return True
+        decisions[0] += 1
+        if decisions[0] > 512:
+            raise _Fallback
+        v = order[pos]
+        first = v if len(adj[n + v]) <= len(adj[n - v]) else -v
+        snap = value[:]
+        if propagate(first) and search(pos + 1):
+            return True
+        value[:] = snap
+        if propagate(-first) and search(pos + 1):
+            return True
+        value[:] = snap
+        return False
+
+    return search(0)
+
+
+def build_code(n, seg, track_starts):
     nn = n << 1
     adj = [[] for _ in range(nn)]
-    used = bytearray(nn)
-    starts = []
     units = []
-    if m > n:
-        # Code table: raw literal a (in -n..n) -> literal code.
-        # index by a + n; slot n holds the unused code for 0.
-        table = [0] * (nn + 1)
-        for v in range(1, n + 1):
-            table[n + v] = (v - 1) << 1
-            table[n - v] = ((v - 1) << 1) | 1
-        for _ in range(m):
-            a = nums[p]
-            b = nums[p + 1]
-            p += 2
-            if b == -a:
-                continue  # tautology: always true, no edges
-            la = table[a + n]
-            lb = table[b + n]
+    table = _TABLE
+    it = iter(seg)
+    if track_starts:
+        used = bytearray(nn)
+        starts = []
+        for a, b in zip(it, it):
+            la = table[a]
+            lb = table[b]
             if la == lb:
                 units.append(la)
+                adj[la ^ 1].append(la)
                 continue
             na = la ^ 1
             nb = lb ^ 1
@@ -78,43 +151,27 @@ def solve_one(n, m, nums, p):
             if not used[nb]:
                 used[nb] = 1
                 starts.append(nb)
-    else:
-        for _ in range(m):
-            a = nums[p]
-            b = nums[p + 1]
-            p += 2
-            if b == -a:
-                continue
-            if a > 0:
-                la = (a - 1) << 1
-            else:
-                la = ((-a - 1) << 1) | 1
-            if b > 0:
-                lb = (b - 1) << 1
-            else:
-                lb = ((-b - 1) << 1) | 1
-            if la == lb:
-                units.append(la)
-                continue
-            na = la ^ 1
-            nb = lb ^ 1
-            adj[na].append(lb)
-            adj[nb].append(la)
-            if not used[na]:
-                used[na] = 1
-                starts.append(na)
-            if not used[nb]:
-                used[nb] = 1
-                starts.append(nb)
+        return adj, units, starts
+    for a, b in zip(it, it):
+        la = table[a]
+        lb = table[b]
+        if la == lb:
+            units.append(la)
+            adj[la ^ 1].append(la)
+            continue
+        adj[la ^ 1].append(lb)
+        adj[lb ^ 1].append(la)
+    return adj, units, None
 
-    # Unit propagation, only when the instance has a unit clause.
-    # value[l]: 0 unassigned, 1 true, 2 false (per literal).
+
+def solve_tarjan_code(n, adj, units, starts):
+    nn = n << 1
     value = bytearray(nn)
     if units:
         stack = []
         for u in units:
             if value[u] == 2:
-                return False, p
+                return False
             if not value[u]:
                 value[u] = 1
                 value[u ^ 1] = 2
@@ -123,30 +180,26 @@ def solve_one(n, m, nums, p):
             v = stack.pop()
             for w in adj[v]:
                 if value[w] == 2:
-                    return False, p
+                    return False
                 if not value[w]:
                     value[w] = 1
                     value[w ^ 1] = 2
                     stack.append(w)
         if all(value):
-            return True, p
-
-    # Iterative Tarjan SCC over the unassigned literals; stop early on
-    # a contradictory component.
+            return True
     index = [-1] * nn
     low = [0] * nn
     onstack = bytearray(nn)
     comp = [-1] * nn
     path = []
-    nxt_index = 0
+    nxt = 0
     comp_id = 0
-
-    for s in starts:
-        if index[s] >= 0 or value[s]:
+    for s in starts if starts is not None else range(nn):
+        if index[s] >= 0 or value[s] or not adj[s]:
             continue
-        index[s] = nxt_index
-        low[s] = nxt_index
-        nxt_index += 1
+        index[s] = nxt
+        low[s] = nxt
+        nxt += 1
         path.append(s)
         onstack[s] = 1
         stack = [(s, iter(adj[s]))]
@@ -155,12 +208,12 @@ def solve_one(n, m, nums, p):
             descended = False
             for w in it:
                 if value[w]:
-                    continue  # assigned by propagation: not residual
+                    continue
                 iw = index[w]
                 if iw < 0:
-                    index[w] = nxt_index
-                    low[w] = nxt_index
-                    nxt_index += 1
+                    index[w] = nxt
+                    low[w] = nxt
+                    nxt += 1
                     path.append(w)
                     onstack[w] = 1
                     stack.append((w, iter(adj[w])))
@@ -172,64 +225,76 @@ def solve_one(n, m, nums, p):
                 stack.pop()
                 if stack:
                     pv = stack[-1][0]
-                    lv = low[v]
-                    if lv < low[pv]:
-                        low[pv] = lv
+                    if low[v] < low[pv]:
+                        low[pv] = low[v]
                 if low[v] == index[v]:
-                    # v is the root of a finished component: pop it.
                     while True:
                         w = path.pop()
                         onstack[w] = 0
                         if comp[w ^ 1] == comp_id:
-                            return False, p
+                            return False
                         comp[w] = comp_id
                         if w == v:
                             break
                     comp_id += 1
-    return True, p
+    return True
+
+
+def solve_one(n, m, seg):
+    if n <= 700:
+        adj, units = build_signed(n, seg)
+        try:
+            return solve_dpll(n, m, adj, units)
+        except _Fallback:
+            adj, units, starts = build_code(n, seg, False)
+            return solve_tarjan_code(n, adj, units, starts)
+    adj, units, starts = build_code(n, seg, m * 2 < (n << 1))
+    return solve_tarjan_code(n, adj, units, starts)
 
 
 def main():
-    # The real grader mounts the case at /input/<id>.in and takes
-    # /output/<id>.out; the kit's process driver stands in for those
-    # mounts with MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR.
-    input_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
-    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    sys.setrecursionlimit(10000)
     in_path = None
     out_path = None
-    if os.path.isdir(input_dir):
-        names = sorted(n for n in os.listdir(input_dir) if n.endswith(".in"))
-        if names:
-            name = names[0]
-            in_path = os.path.join(input_dir, name)
-            if os.path.isdir(output_dir):
-                base = name[:-3] if name.endswith(".in") else name
-                out_path = os.path.join(output_dir, base + ".out")
-    if in_path is not None:
-        with open(in_path, "rb") as f:
-            data = f.read()
-    else:
-        data = sys.stdin.buffer.read()
-
-    nums = list(map(int, data.split()))
-    if not nums:
-        return
-    t = nums[0]
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    try:
+        names = [x for x in os.listdir(in_dir) if x.endswith(".in")]
+    except OSError:
+        names = []
+    if names:
+        name = sorted(names)[0]
+        in_path = os.path.join(in_dir, name)
+        if os.path.isdir(out_dir):
+            out_path = os.path.join(out_dir, name[:-3] + ".out")
+    fd = os.open(in_path, os.O_RDONLY) if in_path is not None else 0
+    chunks = []
+    while True:
+        chunk = os.read(fd, 1 << 22)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        if len(chunk) < (1 << 22):
+            break
+    data = b"".join(chunks)
+    if not data.strip():
+        os._exit(0)
+    nums = parse(data)
     p = 1
     out = []
-    for _ in range(t):
+    for _ in range(nums[0]):
         n = nums[p]
         m = nums[p + 1]
-        p += 2
-        sat, p = solve_one(n, m, nums, p)
-        out.append("SAT" if sat else "UNSAT")
-
-    text = "\n".join(out) + "\n"
+        seg = nums[p + 2:p + 2 + 2 * m]
+        p += 2 + 2 * m
+        out.append("SAT" if solve_one(n, m, seg) else "UNSAT")
+    text = ("\n".join(out) + "\n").encode()
     if out_path is not None:
-        with open(out_path, "w", encoding="utf-8") as f:
-            f.write(text)
+        fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        os.write(fd, text)
     else:
-        sys.stdout.write(text)
+        os.write(1, text)
+    os._exit(0)
 
 
 if __name__ == "__main__":
