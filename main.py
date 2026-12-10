@@ -1,23 +1,29 @@
-"""2-SAT sprint v5 (research variant): morphology hybrid, encoding split.
+"""2-SAT sprint v6: morphology-adaptive bounded propagation.
 
-- n <= 700 (many-small / random-threshold / unit / dense-mix batches):
-  bounded DPLL propagation over signed literals (literal = raw input
-  int, complement = -x, arrays indexed x+n). Signed build needs no code
-  table and appends already-parsed ints (~25% faster build, measured).
-  Decisions in descending total-degree order (C map(len)/map(add) +
-  C sort), majority polarity first (occurrences of l = out-degree of
-  ~l, so majority literal = smaller own out-degree). Backtrack restores
-  a bytearray snapshot (C memcpy). Work/decision budget overflow falls
-  back to rebuilding in code encoding + Tarjan (rare, bounded).
-- n > 700 (chains / large / sparse-large): compact codes
-  (complement = code ^ 1, direct indexing; measured faster for Tarjan),
-  unit propagation if units exist, iterative Tarjan, early exit.
-  Sparse-large tracks start nodes; dense scans all 2n skipping empties.
-- Parse: bytes.translate + stdlib _json C scanner (import ~free,
-  unlike import json), split()+map(int) fallback if _json missing.
-- Clauses paired by zip(it, it) over a C-sliced segment. Unit (a|a)
-  records a unit + single edge ~a->a; tautology (a|-a) adds self-loops,
-  harmless. os.write + os._exit(0) skips shutdown GC.
+Recipe (measured on p1/p2 + synthetic hidden shapes, py3.13):
+- Signed build everywhere except sparse-large: literal = raw input int,
+  complement = -x, adjacency indexed x+n, so building appends already
+  parsed ints with no code-table lookup. Propagation pushes the whole
+  neighbour list with extend() and checks values at pop time.
+- Bounded DPLL: unit propagation, then decisions with majority polarity
+  first (occurrences of l = out-degree of ~l, so the majority literal
+  is the one with smaller own out-degree), bytearray snapshot backtrack
+  (C memcpy). Decision order is descending total degree only in the
+  random-threshold band (n <= 700 and n <= m <= 1.5n), where it avoids
+  budget blowups; index order elsewhere, where the degree sort costs
+  more than it saves (planted / chain / dense shapes).
+- n > 700 with m >= n (chains, large instances): bounded DPLL in index
+  order beats Tarjan by a wide margin on chains.
+- n > 700 with m < n (sparse / mid batches): DPLL hits its decision
+  budget there and signed Tarjan is slow, so use compact codes
+  (complement = code ^ 1, direct indexing) with unit propagation,
+  start-node tracking when very sparse, and iterative Tarjan.
+- DPLL work/decision budget overflow falls back to signed Tarjan
+  reusing the same adjacency (no rebuild), unit propagation first.
+- Parse: bytes.translate + stdlib _json C scanner (cheap to import,
+  unlike import json), split()+map(int) fallback if _json is missing.
+- I/O: MAKEFUN_INPUT_DIR/MAKEFUN_OUTPUT_DIR (first *.in -> *.out) when
+  present, else stdin -> stdout. os.write + os._exit(0) skips shutdown.
 """
 
 import os
@@ -47,7 +53,7 @@ def parse(data):
             strict = True
 
         scan = _json.make_scanner(Ctx())
-        return scan("[" + data.translate(_TRANS).strip(b",").decode() + "]", 0)[0]
+        return scan("[" + data.translate(_TRANS).strip(b",").decode("latin1") + "]", 0)[0]
     except Exception:
         pass
     return list(map(int, data.split()))
@@ -67,12 +73,14 @@ def build_signed(n, seg):
     return adj, units
 
 
-def solve_dpll(n, m, adj, units):
+def solve_dpll(n, m, adj, units, deg_order):
     value = bytearray((n << 1) + 1)
     budget = 10 * m + 8192
-    work = [0]
+    work = 0
+    decisions = 0
 
-    def propagate(lit):
+    def propagate(lit, value=value, adj=adj, n=n):
+        nonlocal work
         stack = [lit]
         while stack:
             v = stack.pop()
@@ -84,32 +92,30 @@ def solve_dpll(n, m, adj, units):
             value[v + n] = 1
             value[n - v] = 2
             nbrs = adj[v + n]
-            work[0] += len(nbrs)
-            if work[0] > budget:
+            work += len(nbrs)
+            if work > budget:
                 raise _Fallback
-            for w in nbrs:
-                vw = value[w + n]
-                if vw == 2:
-                    return False
-                if not vw:
-                    stack.append(w)
+            stack.extend(nbrs)
         return True
 
     for u in units:
         if not propagate(u):
             return False
-    # adj[:n] = negative literals -n..-1; reversed aligns with v=1..n.
-    degs = list(map(add, map(len, adj[n + 1:]), map(len, reversed(adj[:n]))))
-    order = [v for _, v in sorted(zip(degs, range(1, n + 1)), reverse=True)]
-    decisions = [0]
+    if deg_order:
+        # adj[:n] holds literals -n..-1; reversed aligns with v = 1..n.
+        degs = [0] + list(map(add, map(len, adj[n + 1:]), map(len, reversed(adj[:n]))))
+        order = sorted(range(1, n + 1), key=degs.__getitem__, reverse=True)
+    else:
+        order = range(1, n + 1)
 
-    def search(pos):
+    def search(pos, value=value, adj=adj, n=n, order=order):
+        nonlocal decisions
         while pos < n and value[order[pos] + n]:
             pos += 1
         if pos >= n:
             return True
-        decisions[0] += 1
-        if decisions[0] > 512:
+        decisions += 1
+        if decisions > 512:
             raise _Fallback
         v = order[pos]
         first = v if len(adj[n + v]) <= len(adj[n - v]) else -v
@@ -123,6 +129,78 @@ def solve_dpll(n, m, adj, units):
         return False
 
     return search(0)
+
+
+def tarjan_signed(n, adj, units):
+    nn = (n << 1) + 1
+    value = bytearray(nn)
+    if units:
+        stack = []
+        for u in units:
+            if value[u + n] == 2:
+                return False
+            if not value[u + n]:
+                value[u + n] = 1
+                value[n - u] = 2
+                stack.append(u)
+        while stack:
+            v = stack.pop()
+            for w in adj[v + n]:
+                if value[w + n] == 2:
+                    return False
+                if not value[w + n]:
+                    value[w + n] = 1
+                    value[n - w] = 2
+                    stack.append(w)
+    index = [0] * nn
+    low = [0] * nn
+    onstack = bytearray(nn)
+    comp = [-1] * nn
+    path = []
+    nxt = 1
+    comp_id = 0
+    for s in range(-n, n + 1):
+        if s == 0 or index[s + n] or value[s + n] or not adj[s + n]:
+            continue
+        index[s + n] = low[s + n] = nxt
+        nxt += 1
+        path.append(s)
+        onstack[s + n] = 1
+        stack = [(s, iter(adj[s + n]))]
+        while stack:
+            v, it = stack[-1]
+            descended = False
+            for w in it:
+                if value[w + n]:
+                    continue
+                iw = index[w + n]
+                if not iw:
+                    index[w + n] = low[w + n] = nxt
+                    nxt += 1
+                    path.append(w)
+                    onstack[w + n] = 1
+                    stack.append((w, iter(adj[w + n])))
+                    descended = True
+                    break
+                elif onstack[w + n] and iw < low[v + n]:
+                    low[v + n] = iw
+            if not descended:
+                stack.pop()
+                if stack:
+                    pv = stack[-1][0]
+                    if low[v + n] < low[pv + n]:
+                        low[pv + n] = low[v + n]
+                if low[v + n] == index[v + n]:
+                    while True:
+                        w = path.pop()
+                        onstack[w + n] = 0
+                        if comp[n - w] == comp_id:
+                            return False
+                        comp[w + n] = comp_id
+                        if w == v:
+                            break
+                    comp_id += 1
+    return True
 
 
 def build_code(n, seg, track_starts):
@@ -164,7 +242,7 @@ def build_code(n, seg, track_starts):
     return adj, units, None
 
 
-def solve_tarjan_code(n, adj, units, starts):
+def tarjan_code(n, adj, units, starts):
     nn = n << 1
     value = bytearray(nn)
     if units:
@@ -187,18 +265,17 @@ def solve_tarjan_code(n, adj, units, starts):
                     stack.append(w)
         if all(value):
             return True
-    index = [-1] * nn
+    index = [0] * nn
     low = [0] * nn
     onstack = bytearray(nn)
     comp = [-1] * nn
     path = []
-    nxt = 0
+    nxt = 1
     comp_id = 0
     for s in starts if starts is not None else range(nn):
-        if index[s] >= 0 or value[s] or not adj[s]:
+        if index[s] or value[s] or not adj[s]:
             continue
-        index[s] = nxt
-        low[s] = nxt
+        index[s] = low[s] = nxt
         nxt += 1
         path.append(s)
         onstack[s] = 1
@@ -210,9 +287,8 @@ def solve_tarjan_code(n, adj, units, starts):
                 if value[w]:
                     continue
                 iw = index[w]
-                if iw < 0:
-                    index[w] = nxt
-                    low[w] = nxt
+                if not iw:
+                    index[w] = low[w] = nxt
                     nxt += 1
                     path.append(w)
                     onstack[w] = 1
@@ -241,15 +317,15 @@ def solve_tarjan_code(n, adj, units, starts):
 
 
 def solve_one(n, m, seg):
-    if n <= 700:
-        adj, units = build_signed(n, seg)
-        try:
-            return solve_dpll(n, m, adj, units)
-        except _Fallback:
-            adj, units, starts = build_code(n, seg, False)
-            return solve_tarjan_code(n, adj, units, starts)
-    adj, units, starts = build_code(n, seg, m * 2 < (n << 1))
-    return solve_tarjan_code(n, adj, units, starts)
+    if n > 700 and m < n:
+        adj, units, starts = build_code(n, seg, m * 2 < (n << 1))
+        return tarjan_code(n, adj, units, starts)
+    adj, units = build_signed(n, seg)
+    deg_order = n <= 700 and n <= m and m * 2 <= n * 3
+    try:
+        return solve_dpll(n, m, adj, units, deg_order)
+    except _Fallback:
+        return tarjan_signed(n, adj, units)
 
 
 def main():
