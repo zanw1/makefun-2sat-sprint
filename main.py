@@ -1,9 +1,7 @@
 import os
 import gc
-import sys
 
 gc.disable()
-sys.setrecursionlimit(10000)
 
 
 class Node(list):
@@ -16,63 +14,13 @@ POS[0].neg = NEG[0]
 NEG[0].neg = POS[0]
 POS[0].val = NEG[0].val = 0
 NB = [None] * 65536
-ONES32 = int.from_bytes(b"\x01" * 49152, "little")
-MASK15 = ONES32 * 15
+ONES = int.from_bytes(b"\x01" * 24576, "little")
+MASK15 = ONES * 15
 CLEAR = {}
 STAMP = 0
-
-
-def hv(e):
-    return (e & 127) | ((e >> 8 & 63) << 8) | ((e >> 7) & 128)
-
-
-def parse(data):
-    if data[-1:] != b"\n":
-        data += b"\n"
-    parts = []
-    i = 0
-    size = len(data)
-    carry = b""
-    while i < size:
-        take = 49152 - len(carry)
-        chunk = carry + data[i:i + take] if carry else data[i:i + take]
-        i += take
-        s = len(chunk)
-        if i < size:
-            k = chunk.rfind(b" ")
-            k2 = chunk.rfind(b"\n")
-            if k2 > k:
-                k = k2
-            carry = chunk[k + 1:]
-            ones = ONES32
-            mask15 = MASK15
-        else:
-            ones = int.from_bytes(b"\x01" * s, "little")
-            mask15 = ones * 15
-        x = int.from_bytes(chunk, "little")
-        isdig = (x >> 4) & ones
-        sign = (x >> 3) & (x >> 2) & ones
-        sep = ones ^ isdig ^ sign
-        dig = x & mask15
-        c0 = isdig & (sep >> 8)
-        c1 = isdig & (c0 >> 8)
-        val = ((dig & (c0 * 255)) << 8) + (dig & (c1 * 255)) * 655360
-        c2 = isdig & (c1 >> 8)
-        if c2:
-            val += (dig & (c2 * 255)) * 1677721600
-            c3 = isdig & (c2 >> 8)
-            if c3:
-                val += (dig & (c3 * 255)) * 4294967296000
-                c4 = isdig & (c3 >> 8)
-                if c4:
-                    val += ((dig & (c4 * 255)) << 40) * 10000
-        val += ((isdig * 255 + (sign << 8)) & sep) << 12
-        val += (val & (sep << 7)) * 127
-        enc = val | sep * 32896
-        parts.append(enc.to_bytes(s + 1, "little").translate(None, b"\x00"))
-    return memoryview(b"".join(parts)).cast("H")
-
-
+TARJAN = """
+import sys
+sys.setrecursionlimit(10000)
 def tarjan(n):
     for v in range(1, n + 1):
         POS[v].id = v
@@ -83,7 +31,6 @@ def tarjan(n):
     onstack = bytearray(4001)
     path = []
     state = [1, 0, False]
-
     def dfs(v):
         vid = v.id
         index[vid] = low[vid] = state[0]
@@ -111,7 +58,6 @@ def tarjan(n):
                 if w is v:
                     break
             state[1] = cid + 1
-
     for pool, sgn in ((POS, 1), (NEG, -1)):
         for vi in range(1, n + 1):
             s = pool[vi]
@@ -120,6 +66,66 @@ def tarjan(n):
                 if state[2]:
                     return False
     return True
+"""
+
+
+def hd(code):
+    f = code - 32832
+    tth = f // 25600
+    r = f - tth * 25600
+    th = r // 2560
+    lower = r - th * 2560
+    u = lower // 257
+    rem = lower - u * 257
+    h = rem // 17
+    return u + 10 * (rem - h * 17) + 100 * h + 1000 * th + 10000 * tth
+
+
+def parse(data):
+    if data[-1:] != b"\n":
+        data += b"\n"
+    parts = []
+    i = 0
+    size = len(data)
+    carry = b""
+    while i < size:
+        take = 24576 - len(carry)
+        chunk = carry + data[i:i + take] if carry else data[i:i + take]
+        i += take
+        s = len(chunk)
+        if i < size:
+            k = chunk.rfind(b" ")
+            k2 = chunk.rfind(b"\n")
+            if k2 > k:
+                k = k2
+            carry = chunk[k + 1:]
+            ones = ONES
+            mask15 = MASK15
+        else:
+            ones = int.from_bytes(b"\x01" * s, "little")
+            mask15 = ones * 15
+        x = int.from_bytes(chunk, "little")
+        isdig = (x >> 4) & ones
+        sign = (x >> 3) & (x >> 2) & ones
+        sep = ones ^ isdig ^ sign
+        dig = x & mask15
+        c0 = isdig & (sep >> 8)
+        c1 = isdig & (c0 >> 8)
+        val = (dig & ((c0 | c1) * 255)) * 65792
+        c2 = isdig & (c1 >> 8)
+        if c2:
+            val += (dig & (c2 * 255)) * 285212672
+            c3 = isdig & (c2 >> 8)
+            if c3:
+                val += (dig & (c3 * 255)) * 10995116277760
+                c4 = isdig & (c3 >> 8)
+                if c4:
+                    val += (dig & (c4 * 255)) * 28147497671065600
+        val &= sep * 65535
+        val += ((isdig * 255 + (sign << 8)) & sep) << 13
+        val += sep * 32832
+        parts.append(val.to_bytes(s + 1, "little").translate(None, b"\x00"))
+    return memoryview(b"".join(parts)).cast("H")
 
 
 def solve(n, m, units):
@@ -242,11 +248,11 @@ def main():
     out = []
     prev_n = 0
     p = 1
-    total = hv(toks[0])
+    total = hd(toks[0])
     nb = NB
     for _ in range(total):
-        n = hv(toks[p])
-        m = hv(toks[p + 1])
+        n = hd(toks[p])
+        m = hd(toks[p + 1])
         if n >= len(POS):
             pa = POS.append
             na = NEG.append
@@ -259,9 +265,11 @@ def main():
                 b.neg = a
                 a.val = 0
                 b.val = 0
-                e = ((v & 127) | 128) | ((128 | (v >> 8) | ((v & 128) >> 1)) << 8)
-                nb[e] = a
-                nb[e + 4096] = b
+                q, u = divmod(v, 10)
+                q, t = divmod(q, 10)
+                code = 257 * u + t + 17 * (q % 10) + 2560 * (q // 10) + 32832
+                nb[code] = a
+                nb[code + 8192] = b
         if prev_n:
             lst = CLEAR.get(prev_n)
             if lst is None:
@@ -282,6 +290,8 @@ def main():
         try:
             out.append("SAT" if solve(n, m, units) else "UNSAT")
         except OverflowError:
+            if "tarjan" not in globals():
+                exec(TARJAN, globals())
             out.append("SAT" if tarjan(n) else "UNSAT")
         p += 2 + 2 * m
     text = ("\n".join(out) + "\n").encode()
