@@ -97,64 +97,57 @@ def parse(data):
         val += ((isdig255 + (sign << 8)) & sep) << 13; val += sep * 32832
         parts.append(val.to_bytes(s + 1, "little").translate(None, b"\x00"))
     return memoryview(b"".join(parts)).cast("H")
-def solve(n, m, units):
+def probe(n, m, units, cap):
     global STAMP
-    if 5 * m <= 6 * n:
+    STAMP += 2; T = STAMP; F = -T
+    budget = 16 * m + 8192; fwork = 0; assigned = 0
+    for u in units:
+        if u.val is F: return False
+        if u.val is T: continue
+        u.val = T; z = u.neg; z.val = F; todo = [z]
+        for occ in todo:
+            for w in occ:
+                s = w.val
+                if s is T: continue
+                if s is F: return False
+                w.val = T; z = w.neg; z.val = F; todo.append(z)
+        assigned += len(todo)
+        if assigned > cap: return None
+    for v in POS[1:n + 1]:
+        if v.val is T or v.val is F or not v or not v.neg: continue
+        lit = v; flipped = False
+        while True:
+            lit.val = T; z = lit.neg; z.val = F; todo = [z]; bad = False
+            for occ in todo:
+                for w in occ:
+                    s = w.val
+                    if s is T: continue
+                    if s is F: bad = True; break
+                    w.val = T; z = w.neg; z.val = F; todo.append(z)
+                if bad: break
+            if not bad:
+                assigned += len(todo)
+                if assigned > cap: return None
+                break
+            if flipped: return False
+            flipped = True; fwork += len(todo)
+            if fwork > budget: raise OverflowError
+            for x in todo: x.val = 0; x.neg.val = 0
+            lit = lit.neg
+    return True
+def solve(n, m, units):
+    if 5 * m <= 3 * n:
         if "greedy" not in globals(): exec(GREEDY, globals())
         cand = [v for v in POS[1:n + 1] if v and v.neg]
         r = greedy(units, cand)
         if r is not None: return r
-        pos = 0; ncand = len(cand)
-    else:
-        cand = POS; pos = 1; ncand = n + 1
-    STAMP += 2; stamp = STAMP; neg_stamp = -stamp
-    trail = []; tapp = trail.append; budget = 16 * m + 8192; work = 0
-    for u in units:
-        if u.val is neg_stamp: return False
-        if u.val is not stamp:
-            u.val = stamp; u.neg.val = neg_stamp; tapp(u)
-    for v in trail:
-        for w in v.neg:
-            wv = w.val
-            if wv is stamp: continue
-            if wv is neg_stamp: return False
-            w.val = stamp; w.neg.val = neg_stamp; tapp(w)
-    stack = []; sapp = stack.append
-    while True:
-        if len(trail) == n: return True
-        while pos < ncand:
-            v = cand[pos]; vv = v.val
-            if vv is stamp or vv is neg_stamp or not v or not v.neg:
-                pos += 1; continue
-            break
-        if pos >= ncand: return True
-        sapp([pos, len(trail), 0]); lit = cand[pos]
-        while True:
-            mark = len(trail); ok = True
-            if lit.val is neg_stamp: ok = False
-            elif lit.val is not stamp:
-                lit.val = stamp; lit.neg.val = neg_stamp; tapp(lit); i = mark
-                try:
-                    while ok:
-                        vv = trail[i]; i += 1
-                        for w in vv.neg:
-                            wv = w.val
-                            if wv is stamp: continue
-                            if wv is neg_stamp: ok = False; break
-                            w.val = stamp; w.neg.val = neg_stamp; tapp(w)
-                except IndexError: pass
-            work += len(trail) - mark
-            if work > budget: raise OverflowError
-            if ok:
-                pos = stack[-1][0] + 1; break
-            while True:
-                if not stack: return False
-                ent = stack[-1]; mk = ent[1]
-                for x in trail[mk:]: x.val = 0; x.neg.val = 0
-                del trail[mk:]
-                if not ent[2]:
-                    ent[2] = 1; lit = cand[ent[0]].neg; break
-                stack.pop()
+    return probe(n, m, units, 1 << 30)
+def build(seg):
+    units = []; ua = units.append; nb = NB
+    for ea, eb in zip(seg[::2], seg[1::2]):
+        a = nb[ea]; b = nb[eb]; a.append(b); b.append(a)
+        if a is b: ua(a)
+    return units
 def main():
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
@@ -201,11 +194,18 @@ def main():
             if prev_m < prev_n: any(map(list.clear, filter(None, lst)))
             else: any(map(list.clear, lst))
         prev_n = n; prev_m = m
-        seg = toks[p + 2:p + 2 + 2 * m]; units = []; ua = units.append
-        for ea, eb in zip(seg[::2], seg[1::2]):
-            a = nb[ea]; b = nb[eb]; a.append(b); b.append(a)
-            if a is b: ua(a)
-        try: out.append("SAT" if solve(n, m, units) else "UNSAT")
+        seg = toks[p + 2:p + 2 + 2 * m]
+        try:
+            if m >= 4 * n:
+                units = build(seg[:4 * n])
+                try: r = probe(n, 2 * n, units, n >> 3)
+                except OverflowError: r = None
+                if r is False:
+                    out.append("UNSAT"); p += 2 + 2 * m; continue
+                units += build(seg[4 * n:])
+            else:
+                units = build(seg)
+            out.append("SAT" if solve(n, m, units) else "UNSAT")
         except OverflowError:
             if "tarjan" not in globals(): exec(TARJAN, globals())
             out.append("SAT" if tarjan(n) else "UNSAT")
