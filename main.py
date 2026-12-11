@@ -108,7 +108,7 @@ def solve(n, m, units):
     else:
         cand = POS; pos = 1; ncand = n + 1
     STAMP += 2; stamp = STAMP; neg_stamp = -stamp
-    trail = []; tapp = trail.append; budget = 40 * m + 8192; work = 0
+    trail = []; tapp = trail.append; budget = 16 * m + 8192; work = 0
     for u in units:
         if u.val is neg_stamp: return False
         if u.val is not stamp:
@@ -128,7 +128,7 @@ def solve(n, m, units):
                 pos += 1; continue
             break
         if pos >= ncand: return True
-        sapp((pos << 32) | (len(trail) << 1)); lit = cand[pos]
+        sapp([pos, len(trail), 0]); lit = cand[pos]
         while True:
             mark = len(trail); ok = True
             if lit.val is neg_stamp: ok = False
@@ -136,25 +136,25 @@ def solve(n, m, units):
                 lit.val = stamp; lit.neg.val = neg_stamp; tapp(lit); i = mark
                 try:
                     while ok:
-                        vv = trail[i]; i += 1; adj = vv.neg; work += len(adj)
-                        for w in adj:
+                        vv = trail[i]; i += 1
+                        for w in vv.neg:
                             wv = w.val
                             if wv is stamp: continue
                             if wv is neg_stamp: ok = False; break
                             w.val = stamp; w.neg.val = neg_stamp; tapp(w)
                 except IndexError: pass
+            work += len(trail) - mark
+            if work > budget: raise OverflowError
             if ok:
-                if work > budget: raise OverflowError
-                pos = (stack[-1] >> 32) + 1; break
+                pos = stack[-1][0] + 1; break
             while True:
                 if not stack: return False
-                code = stack[-1]; mk = (code >> 1) & 0x7FFFFFFF
+                ent = stack[-1]; mk = ent[1]
                 for x in trail[mk:]: x.val = 0; x.neg.val = 0
                 del trail[mk:]
-                if not code & 1:
-                    stack[-1] = code | 1; lit = cand[code >> 32].neg; break
+                if not ent[2]:
+                    ent[2] = 1; lit = cand[ent[0]].neg; break
                 stack.pop()
-            if work > budget: raise OverflowError
 def main():
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
@@ -165,21 +165,26 @@ def main():
         name = min(names); in_path = os.path.join(in_dir, name)
         if os.path.isdir(out_dir): out_path = os.path.join(out_dir, name[:-3] + ".out")
     fd = os.open(in_path, os.O_RDONLY) if in_path is not None else 0
-    chunks = []
-    while True:
-        chunk = os.read(fd, 1048576)
-        if not chunk: break
-        chunks.append(chunk)
-    toks = parse(chunks[0] if len(chunks) == 1 else b"".join(chunks))
-    out = []; prev_n = 0; p = 1; total = hd(toks[0]); nb = NB
+    data = os.read(fd, 1048576)
+    if len(data) == 1048576 or in_path is None:
+        chunks = [data]
+        while True:
+            chunk = os.read(fd, 1048576)
+            if not chunk: break
+            chunks.append(chunk)
+        data = b"".join(chunks)
+    toks = parse(data)
+    out = []; prev_n = 0; prev_m = 0; p = 1; total = hd(toks[0]); nb = NB
     for _ in range(total):
         n = hd(toks[p]); m = hd(toks[p + 1])
         if n >= len(POS):
-            pa = POS.append; na = NEG.append; v0 = len(POS)
+            v0 = len(POS); k = n + 1 - v0
+            newa = list(map(Node, [()] * k)); newb = list(map(Node, [()] * k))
+            POS.extend(newa); NEG.extend(newb)
             q, u = divmod(v0, 10); q, t = divmod(q, 10)
             code = 257 * u + t + 17 * (q % 10) + 2560 * (q // 10) + 32832
-            for v in range(v0, n + 1):
-                a = Node(()); b = Node(()); pa(a); na(b)
+            v = v0
+            for a, b in zip(newa, newb):
                 a.neg = b; b.neg = a; a.val = b.val = 0
                 nb[code] = a; nb[code + 8192] = b
                 code += 257
@@ -188,12 +193,15 @@ def main():
                     if v % 100 == 99:
                         code += 7
                         if v % 1000 == 999: code += 2390
+                v += 1
         if prev_n:
             lst = CLEAR.get(prev_n)
             if lst is None:
                 lst = POS[1:prev_n + 1] + NEG[1:prev_n + 1]; CLEAR[prev_n] = lst
-            any(map(list.clear, filter(None, lst)))
-        prev_n = n; seg = toks[p + 2:p + 2 + 2 * m]; units = []; ua = units.append
+            if prev_m < prev_n: any(map(list.clear, filter(None, lst)))
+            else: any(map(list.clear, lst))
+        prev_n = n; prev_m = m
+        seg = toks[p + 2:p + 2 + 2 * m]; units = []; ua = units.append
         for ea, eb in zip(seg[::2], seg[1::2]):
             a = nb[ea]; b = nb[eb]; a.append(b); b.append(a)
             if a is b: ua(a)
