@@ -1,13 +1,11 @@
-import os
-import gc
+import os, gc
 gc.disable()
 class Node(list):
     __slots__ = ("neg", "val", "id")
 POS = [Node(())]; NEG = [Node(())]
 POS[0].neg = NEG[0]; NEG[0].neg = POS[0]; POS[0].val = NEG[0].val = 0
-NB = [None] * 65536
-ONES = int.from_bytes(b"\x01" * 32768, "little"); MASK15 = ONES * 15
-CLEAR = {}; STAMP = 0
+NB = [None] * 65536; CLEAR = {}; STAMP = 0
+ONES = int.from_bytes(b"\x01" * 24576, "little"); MASK15 = ONES * 15
 TARJAN = """
 import sys
 sys.setrecursionlimit(10000)
@@ -74,7 +72,7 @@ def parse(data):
     if data[-1:] != b"\n": data += b"\n"
     parts = []; i = 0; size = len(data); carry = b""
     while i < size:
-        take = 32768 - len(carry)
+        take = 24576 - len(carry)
         chunk = carry + data[i:i + take] if carry else data[i:i + take]
         i += take; s = len(chunk)
         if i < size:
@@ -135,16 +133,9 @@ def probe(n, m, units, cap):
             for x in todo: x.val = 0; x.neg.val = 0
             lit = lit.neg
     return True
-def solve(n, m, units):
-    if 5 * m <= 3 * n:
-        if "greedy" not in globals(): exec(GREEDY, globals())
-        cand = [v for v in POS[1:n + 1] if v and v.neg]
-        r = greedy(units, cand)
-        if r is not None: return r
-    return probe(n, m, units, 1 << 30)
 def build(seg):
-    units = []; ua = units.append; nb = NB
-    for ea, eb in zip(seg[::2], seg[1::2]):
+    units = []; ua = units.append; nb = NB; it = iter(seg)
+    for ea, eb in zip(it, it):
         a = nb[ea]; b = nb[eb]; a.append(b); b.append(a)
         if a is b: ua(a)
     return units
@@ -196,16 +187,23 @@ def main():
         prev_n = n; prev_m = m
         seg = toks[p + 2:p + 2 + 2 * m]
         try:
-            if m >= 4 * n:
-                units = build(seg[:4 * n])
-                try: r = probe(n, 2 * n, units, n >> 3)
+            if m >= 2 * n:
+                k = 5 * n // 4
+                units = build(seg[:2 * k])
+                try: r = probe(n, k, units, n >> 4)
                 except OverflowError: r = None
                 if r is False:
                     out.append("UNSAT"); p += 2 + 2 * m; continue
-                units += build(seg[4 * n:])
+                units += build(seg[2 * k:])
             else:
                 units = build(seg)
-            out.append("SAT" if solve(n, m, units) else "UNSAT")
+            if 5 * m <= 3 * n:
+                if "greedy" not in globals(): exec(GREEDY, globals())
+                r = greedy(units, [v for v in POS[1:n + 1] if v and v.neg])
+                if r is None: r = probe(n, m, units, 1 << 30)
+            else:
+                r = probe(n, m, units, 1 << 30)
+            out.append("SAT" if r else "UNSAT")
         except OverflowError:
             if "tarjan" not in globals(): exec(TARJAN, globals())
             out.append("SAT" if tarjan(n) else "UNSAT")
@@ -215,4 +213,4 @@ def main():
         fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644); os.write(fd, text)
     else: os.write(1, text)
     os._exit(0)
-if __name__ == "__main__": main()
+main()
