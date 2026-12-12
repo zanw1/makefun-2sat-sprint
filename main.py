@@ -1,216 +1,163 @@
-import os, gc
+import os,gc
 gc.disable()
-class Node(list):
-    __slots__ = ("neg", "val", "id")
-POS = [Node(())]; NEG = [Node(())]
-POS[0].neg = NEG[0]; NEG[0].neg = POS[0]; POS[0].val = NEG[0].val = 0
-NB = [None] * 65536; CLEAR = {}; STAMP = 0
-ONES = int.from_bytes(b"\x01" * 24576, "little"); MASK15 = ONES * 15
-TARJAN = """
+class N(list):
+ __slots__=("neg","val")
+OFF=[]
+POS=[N(())];NEG=[N(())]
+POS[0].neg=NEG[0];NEG[0].neg=POS[0];POS[0].val=NEG[0].val=OFF
+NB=[None]*65536;CLEAR={}
+ONES=int.from_bytes(b"\x01"*24576,"little");MASK15=ONES*15
+DEL=bytes(range(100))
+TARJAN="""
 import sys
 sys.setrecursionlimit(10000)
 def tarjan(n):
-    for v in range(1, n + 1):
-        POS[v].id = v; NEG[v].id = -v
-    index = [0] * 4001; low = [0] * 4001; comp = [-1] * 4001
-    onstack = bytearray(4001); path = []; state = [1, 0, False]
-    def dfs(v):
-        vid = v.id; index[vid] = low[vid] = state[0]; state[0] += 1
-        path.append(v); onstack[vid] = 1
-        for w in v.neg:
-            wid = w.id; iw = index[wid]
-            if not iw:
-                dfs(w)
-                if low[wid] < low[vid]: low[vid] = low[wid]
-            elif onstack[wid] and iw < low[vid]: low[vid] = iw
-        if low[vid] == index[vid]:
-            cid = state[1]
-            while True:
-                w = path.pop(); wid = w.id; onstack[wid] = 0
-                if comp[-wid] == cid: state[2] = True
-                comp[wid] = cid
-                if w is v: break
-            state[1] = cid + 1
-    for pool, sgn in ((POS, 1), (NEG, -1)):
-        for vi in range(1, n + 1):
-            s = pool[vi]
-            if not index[sgn * vi] and s.neg:
-                dfs(s)
-                if state[2]: return False
-    return True
+ for v in range(1,n+1):POS[v].val=v;NEG[v].val=-v
+ ix=[0]*4001;low=[0]*4001;comp=[-1]*4001;on=bytearray(4001);path=[];st=[1,0,False]
+ def dfs(v):
+  d=v.val;ix[d]=low[d]=st[0];st[0]+=1;path.append(v);on[d]=1
+  for w in v.neg:
+   e=w.val;i=ix[e]
+   if not i:
+    dfs(w)
+    if low[e]<low[d]:low[d]=low[e]
+   elif on[e] and i<low[d]:low[d]=i
+  if low[d]==ix[d]:
+   c=st[1]
+   while True:
+    w=path.pop();e=w.val;on[e]=0
+    if comp[-e]==c:st[2]=True
+    comp[e]=c
+    if w is v:break
+   st[1]=c+1
+ for pool,sg in ((POS,1),(NEG,-1)):
+  for vi in range(1,n+1):
+   s=pool[vi]
+   if not ix[sg*vi] and s.neg:
+    dfs(s)
+    if st[2]:return False
+ return True
 """
-GREEDY = """
-def greedy(units, cand):
-    global STAMP
-    STAMP += 2; stamp = STAMP; neg_stamp = -stamp
-    trail = []; tapp = trail.append
-    for u in units:
-        if u.val is neg_stamp: return False
-        if u.val is not stamp:
-            u.val = stamp; u.neg.val = neg_stamp; tapp(u)
-    i = 0; cand_iter = iter(cand)
-    while True:
-        try:
-            while True:
-                vv = trail[i]; i += 1
-                for w in vv.neg:
-                    wv = w.val
-                    if wv is stamp: continue
-                    if wv is neg_stamp: return None
-                    w.val = stamp; w.neg.val = neg_stamp; tapp(w)
-        except IndexError: pass
-        for v in cand_iter:
-            if v.val is not stamp and v.val is not neg_stamp:
-                v.val = stamp; v.neg.val = neg_stamp; tapp(v); break
-        else: return True
-"""
-def hd(code):
-    f = code - 32832; tth = f // 25600; r = f - tth * 25600; th = r // 2560
-    lower = r - th * 2560; u = lower // 257; rem = lower - u * 257; h = rem // 17
-    return u + 10 * (rem - h * 17) + 100 * h + 1000 * th + 10000 * tth
+def hd(c):
+ r=65535^c;h=r>>8
+ return (h&15)*1000+(h>>4)*100+(r&255)
 def parse(data):
-    if data[-1:] != b"\n": data += b"\n"
-    parts = []; i = 0; size = len(data); carry = b""
-    while i < size:
-        take = 24576 - len(carry)
-        chunk = carry + data[i:i + take] if carry else data[i:i + take]
-        i += take; s = len(chunk)
-        if i < size:
-            k = chunk.rfind(b" "); k2 = chunk.rfind(b"\n")
-            if k2 > k: k = k2
-            carry = chunk[k + 1:]; ones = ONES; mask15 = MASK15
-        else:
-            ones = int.from_bytes(b"\x01" * s, "little"); mask15 = ones * 15
-        x = int.from_bytes(chunk, "little")
-        isdig = (x >> 4) & ones; sign = (x >> 3) & (x >> 2) & ones
-        sep = ones ^ isdig ^ sign; isdig255 = isdig * 255
-        digm = (x & mask15) & isdig255; val = digm * 65792
-        c1 = isdig & (sep >> 16); c2 = isdig & (c1 >> 8)
-        if c2:
-            val += (digm & (c2 * 255)) * 285212672; c3 = isdig & (c2 >> 8)
-            if c3:
-                val += (digm & (c3 * 255)) * 10995116277760; c4 = isdig & (c3 >> 8)
-                if c4: val += (digm & (c4 * 255)) * 28147497671065600
-        val &= sep * 65535
-        val += ((isdig255 + (sign << 8)) & sep) << 13; val += sep * 32832
-        parts.append(val.to_bytes(s + 1, "little").translate(None, b"\x00"))
-    return memoryview(b"".join(parts)).cast("H")
-def probe(n, m, units, cap):
-    global STAMP
-    STAMP += 2; T = STAMP; F = -T
-    budget = 16 * m + 8192; fwork = 0; assigned = 0
-    for u in units:
-        if u.val is F: return False
-        if u.val is T: continue
-        u.val = T; z = u.neg; z.val = F; todo = [z]
-        for occ in todo:
-            for w in occ:
-                s = w.val
-                if s is T: continue
-                if s is F: return False
-                w.val = T; z = w.neg; z.val = F; todo.append(z)
-        assigned += len(todo)
-        if assigned > cap: return None
-    for v in POS[1:n + 1]:
-        if v.val is T or v.val is F or not v or not v.neg: continue
-        lit = v; flipped = False
-        while True:
-            lit.val = T; z = lit.neg; z.val = F; todo = [z]; bad = False
-            for occ in todo:
-                for w in occ:
-                    s = w.val
-                    if s is T: continue
-                    if s is F: bad = True; break
-                    w.val = T; z = w.neg; z.val = F; todo.append(z)
-                if bad: break
-            if not bad:
-                assigned += len(todo)
-                if assigned > cap: return None
-                break
-            if flipped: return False
-            flipped = True; fwork += len(todo)
-            if fwork > budget: raise OverflowError
-            for x in todo: x.val = 0; x.neg.val = 0
-            lit = lit.neg
-    return True
+ if data[-1:]!=b"\n":data+=b"\n"
+ parts=bytearray();i=0;size=len(data);carry=b""
+ while i<size:
+  take=24576-len(carry)
+  chunk=carry+data[i:i+take] if carry else data[i:i+take]
+  i+=take;s=len(chunk)
+  if i<size:
+   k=chunk.rfind(b" ");k2=chunk.rfind(b"\n")
+   if k2>k:k=k2
+   carry=chunk[k+1:]
+  elif s<24576:
+   chunk+=b"0"*(24576-s);s=24576
+  x=int.from_bytes(chunk,"little")
+  isdig=(x>>4)&ONES
+  t=ONES^isdig;sign=x&t;sep=t^sign
+  F=isdig*255
+  d=(x&MASK15)&F
+  P=((d*2561)&F)<<8
+  J=(sep>>24)&isdig&(isdig>>8)
+  U=((P|(d<<4))&(J*255))<<32
+  L=sep*65535
+  S=((F+(sign<<8))&sep)<<10
+  val=L^P^U^S
+  parts+=val.to_bytes(s+1,"little").translate(None,DEL)
+ return memoryview(parts).cast("H")
+def probe(m,cap,roots):
+ M=[None];budget=16*m+8192;fwork=0;assigned=0
+ for v in filter(None,roots):
+  if not v.neg or v.val or v.neg.val:continue
+  lit=v;flipped=False
+  while True:
+   lit.val=M;q=[lit.neg]
+   for f in q:
+    for b in f:
+     if b.val:continue
+     g=b.neg
+     if g.val:break
+     b.val=M;q.append(g)
+    else:continue
+    break
+   else:
+    if cap is not None:
+     assigned+=len(q)
+     if assigned>cap:
+      M.clear();return None
+    break
+   if flipped:
+    M.clear();return False
+   flipped=True;fwork+=len(q)
+   if fwork>budget:
+    M.clear();raise OverflowError
+   for g in q:g.neg.val=OFF
+   lit=lit.neg
+ M.clear();return True
 def build(seg):
-    units = []; ua = units.append; nb = NB; it = iter(seg)
-    for ea, eb in zip(it, it):
-        a = nb[ea]; b = nb[eb]; a.append(b); b.append(a)
-        if a is b: ua(a)
-    return units
+ nb=NB;it=iter(seg)
+ for ea,eb,ec,ed in zip(it,it,it,it):
+  a=nb[ea];b=nb[eb];a.append(b);b.append(a)
+  a=nb[ec];b=nb[ed];a.append(b);b.append(a)
+ if (len(seg)>>1)&1:
+  a=nb[seg[-2]];b=nb[seg[-1]];a.append(b);b.append(a)
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    try: names = [x for x in os.listdir(in_dir) if x.endswith(".in")]
-    except OSError: names = []
-    in_path = out_path = None
-    if names:
-        name = min(names); in_path = os.path.join(in_dir, name)
-        if os.path.isdir(out_dir): out_path = os.path.join(out_dir, name[:-3] + ".out")
-    fd = os.open(in_path, os.O_RDONLY) if in_path is not None else 0
-    data = os.read(fd, 1048576)
-    if len(data) == 1048576 or in_path is None:
-        chunks = [data]
-        while True:
-            chunk = os.read(fd, 1048576)
-            if not chunk: break
-            chunks.append(chunk)
-        data = b"".join(chunks)
-    toks = parse(data)
-    out = []; prev_n = 0; prev_m = 0; p = 1; total = hd(toks[0]); nb = NB
-    for _ in range(total):
-        n = hd(toks[p]); m = hd(toks[p + 1])
-        if n >= len(POS):
-            v0 = len(POS); k = n + 1 - v0
-            newa = list(map(Node, [()] * k)); newb = list(map(Node, [()] * k))
-            POS.extend(newa); NEG.extend(newb)
-            q, u = divmod(v0, 10); q, t = divmod(q, 10)
-            code = 257 * u + t + 17 * (q % 10) + 2560 * (q // 10) + 32832
-            v = v0
-            for a, b in zip(newa, newb):
-                a.neg = b; b.neg = a; a.val = b.val = 0
-                nb[code] = a; nb[code + 8192] = b
-                code += 257
-                if v % 10 == 9:
-                    code -= 2569
-                    if v % 100 == 99:
-                        code += 7
-                        if v % 1000 == 999: code += 2390
-                v += 1
-        if prev_n:
-            lst = CLEAR.get(prev_n)
-            if lst is None:
-                lst = POS[1:prev_n + 1] + NEG[1:prev_n + 1]; CLEAR[prev_n] = lst
-            if prev_m < prev_n: any(map(list.clear, filter(None, lst)))
-            else: any(map(list.clear, lst))
-        prev_n = n; prev_m = m
-        seg = toks[p + 2:p + 2 + 2 * m]
-        try:
-            if m >= 2 * n:
-                k = 5 * n // 4
-                units = build(seg[:2 * k])
-                try: r = probe(n, k, units, n >> 4)
-                except OverflowError: r = None
-                if r is False:
-                    out.append("UNSAT"); p += 2 + 2 * m; continue
-                units += build(seg[2 * k:])
-            else:
-                units = build(seg)
-            if 5 * m <= 3 * n:
-                if "greedy" not in globals(): exec(GREEDY, globals())
-                r = greedy(units, [v for v in POS[1:n + 1] if v and v.neg])
-                if r is None: r = probe(n, m, units, 1 << 30)
-            else:
-                r = probe(n, m, units, 1 << 30)
-            out.append("SAT" if r else "UNSAT")
-        except OverflowError:
-            if "tarjan" not in globals(): exec(TARJAN, globals())
-            out.append("SAT" if tarjan(n) else "UNSAT")
-        p += 2 + 2 * m
-    text = ("\n".join(out) + "\n").encode()
-    if out_path is not None:
-        fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644); os.write(fd, text)
-    else: os.write(1, text)
-    os._exit(0)
+ d=os.environ.get("MAKEFUN_INPUT_DIR","/input")
+ o=os.environ.get("MAKEFUN_OUTPUT_DIR","/output")
+ try:names=[x for x in os.listdir(d) if x.endswith(".in")]
+ except OSError:names=[]
+ ip=op=None
+ if names:
+  name=min(names);ip=os.path.join(d,name)
+  if os.path.isdir(o):op=os.path.join(o,name[:-3]+".out")
+ data=open(ip,"rb").read() if ip is not None else os.fdopen(0,"rb").read()
+ toks=parse(data)
+ out=[];pn=0;pm=0;p=1;total=hd(toks[0]);nb=NB;rc={}
+ for _ in range(total):
+  n=hd(toks[p]);m=hd(toks[p+1])
+  if n>=len(POS):
+   v0=len(POS);k=n+1-v0
+   na=list(map(N,[()]*k));nb2=list(map(N,[()]*k))
+   POS.extend(na);NEG.extend(nb2);v=v0
+   for a,b in zip(na,nb2):
+    a.neg=b;b.neg=a;a.val=b.val=OFF
+    q,lo=divmod(v,100)
+    code=65535^((((q%10)<<4)|(q//10))<<8|lo)
+    nb[code]=a;nb[code^1024]=b;v+=1
+  if pn:
+   lst=CLEAR.get(pn)
+   if lst is None:
+    lst=POS[1:pn+1]+NEG[1:pn+1];CLEAR[pn]=lst
+   if pm<pn:any(map(list.clear,filter(None,lst)))
+   else:any(map(list.clear,lst))
+  pn=n;pm=m
+  roots=rc.get(n)
+  if roots is None:
+   roots=POS[1:n+1];rc[n]=roots
+  seg=toks[p+2:p+2+2*m]
+  try:
+   if m>=2*n:
+    k=5*n//4
+    build(seg[:2*k])
+    try:r=probe(k,n>>3,roots)
+    except OverflowError:r=None
+    if r is False:
+     out.append("UNSAT");p+=2+2*m;continue
+    build(seg[2*k:])
+   else:build(seg)
+   r=probe(m,None,roots)
+   out.append("SAT" if r else "UNSAT")
+  except OverflowError:
+   if "tarjan" not in globals():exec(TARJAN,globals())
+   r=tarjan(n)
+   for v in POS[1:n+1]+NEG[1:n+1]:v.val=OFF
+   out.append("SAT" if r else "UNSAT")
+  p+=2+2*m
+ text=("\n".join(out)+"\n").encode()
+ if op is not None:
+  fd=os.open(op,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o644);os.write(fd,text)
+ else:os.write(1,text)
+ os._exit(0)
 main()
