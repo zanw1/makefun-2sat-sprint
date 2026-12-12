@@ -38,6 +38,24 @@ def tarjan(n):
     if st[2]:return False
  return True
 """
+BT="""
+def build_touched(seg,tch):
+ nb=NB;it=iter(seg)
+ for ea,eb,ec,ed in zip(it,it,it,it):
+  a=nb[ea];b=nb[eb]
+  if not a:tch.append(a)
+  if not b:tch.append(b)
+  a.append(b);b.append(a)
+  a=nb[ec];b=nb[ed]
+  if not a:tch.append(a)
+  if not b:tch.append(b)
+  a.append(b);b.append(a)
+ if (len(seg)>>1)&1:
+  a=nb[seg[-2]];b=nb[seg[-1]]
+  if not a:tch.append(a)
+  if not b:tch.append(b)
+  a.append(b);b.append(a)
+"""
 def hd(c):
  r=65535^c;h=r>>8
  return (h&15)*1000+(h>>4)*100+(r&255)
@@ -114,9 +132,22 @@ def main():
   if os.path.isdir(o):op=os.path.join(o,name[:-3]+".out")
  data=open(ip,"rb").read() if ip is not None else os.fdopen(0,"rb").read()
  toks=parse(data)
- out=[];pn=0;pm=0;p=1;total=hd(toks[0]);nb=NB;rc={}
+ out=[];pn=0;pm=0;p=1;total=hd(toks[0]);nb=NB;rc={};tch=None
  for _ in range(total):
   n=hd(toks[p]);m=hd(toks[p+1])
+  if m<=2:
+   if m==2 and toks[p+2]==toks[p+3] and toks[p+4]==toks[p+5] and toks[p+2]^toks[p+4]==1024:
+    out.append("UNSAT")
+   else:out.append("SAT")
+   p+=2+2*m;continue
+  if tch is not None:
+   any(map(list.clear,tch));tch=None;pn=0
+  elif pn:
+   lst=CLEAR.get(pn)
+   if lst is None:
+    lst=POS[1:pn+1]+NEG[1:pn+1];CLEAR[pn]=lst
+   if pm<pn:any(map(list.clear,filter(None,lst)))
+   else:any(map(list.clear,lst))
   if n>=len(POS):
    v0=len(POS);k=n+1-v0
    na=list(map(N,[()]*k));nb2=list(map(N,[()]*k))
@@ -126,29 +157,29 @@ def main():
     q,lo=divmod(v,100)
     code=65535^((((q%10)<<4)|(q//10))<<8|lo)
     nb[code]=a;nb[code^1024]=b;v+=1
-  if pn:
-   lst=CLEAR.get(pn)
-   if lst is None:
-    lst=POS[1:pn+1]+NEG[1:pn+1];CLEAR[pn]=lst
-   if pm<pn:any(map(list.clear,filter(None,lst)))
-   else:any(map(list.clear,lst))
   pn=n;pm=m
-  roots=rc.get(n)
-  if roots is None:
-   roots=POS[1:n+1];rc[n]=roots
-  seg=toks[p+2:p+2+2*m]
   try:
-   if m>=2*n:
-    k=5*n//4
-    build(seg[:2*k])
-    try:r=probe(k,n>>3,roots)
-    except OverflowError:r=None
-    if r is False:
-     out.append("UNSAT");p+=2+2*m;continue
-    build(seg[2*k:])
-   else:build(seg)
-   r=probe(m,None,roots)
-   out.append("SAT" if r else "UNSAT")
+   if 2*m<n:
+    tch=[]
+    if "build_touched" not in globals():exec(BT,globals())
+    build_touched(toks[p+2:p+2+2*m],tch)
+    r=probe(m,None,tch)
+    out.append("SAT" if r else "UNSAT")
+   else:
+    roots=rc.get(n)
+    if roots is None:
+     roots=POS[1:n+1];rc[n]=roots
+    if m>=2*n:
+     k=5*n//4
+     build(toks[p+2:p+2+2*k])
+     try:r=probe(k,n>>3,roots)
+     except OverflowError:r=None
+     if r is False:
+      out.append("UNSAT");p+=2+2*m;continue
+     build(toks[p+2+2*k:p+2+2*m])
+    else:build(toks[p+2:p+2+2*m])
+    r=probe(m,None,roots)
+    out.append("SAT" if r else "UNSAT")
   except OverflowError:
    if "tarjan" not in globals():exec(TARJAN,globals())
    r=tarjan(n)
