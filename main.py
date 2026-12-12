@@ -61,7 +61,7 @@ def hd(c):
  return (h&15)*1000+(h>>4)*100+(r&255)
 def parse(data):
  if data[-1:]!=b"\n":data+=b"\n"
- parts=bytearray();i=0;size=len(data);carry=b""
+ parts=[];i=0;size=len(data);carry=b""
  while i<size:
   take=24576-len(carry)
   chunk=carry+data[i:i+take] if carry else data[i:i+take]
@@ -83,8 +83,8 @@ def parse(data):
   L=sep*65535
   S=((F+(sign<<8))&sep)<<10
   val=L^P^U^S
-  parts+=val.to_bytes(s+1,"little").translate(None,DEL)
- return memoryview(parts).cast("H")
+  parts.append(val.to_bytes(s+1,"little").translate(None,DEL))
+ return memoryview(b"".join(parts)).cast("H")
 def probe(m,cap,roots):
  M=[None];budget=16*m+8192;fwork=0;assigned=0
  for v in filter(None,roots):
